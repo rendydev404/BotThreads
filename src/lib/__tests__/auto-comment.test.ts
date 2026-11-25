@@ -162,10 +162,10 @@ describe("saringan kandidat", () => {
     expect(OWN_ONLY_NOTE).toContain("Sebelum izin pencarian disetujui Meta");
   });
 
-  it("melewati balasan, blokir, akun BotThreads, posting lama, teks pendek, dan topik sensitif", () => {
+  it("balasan tetap kandidat; melewati blokir, akun BotThreads, posting lama, teks pendek, dan topik sensitif", () => {
     const r = filterCandidates(
       [
-        post({ id: "a", isReply: true }),
+        post({ id: "a", username: "balasan", isReply: true }),
         post({ id: "b", username: "diblokir" }),
         post({ id: "c", username: "akunbot" }),
         post({ id: "d", username: "lama", timestamp: new Date(NOW.getTime() - 25 * HOUR).toISOString() }),
@@ -177,9 +177,8 @@ describe("saringan kandidat", () => {
       ],
       ctx
     );
-    expect(r.eligible.map((p) => p.id)).toEqual(["ok"]);
+    expect(r.eligible.map((p) => p.id).sort()).toEqual(["a", "ok"]);
     expect(Object.fromEntries(r.skipped.map((s) => [s.post.id, s.reason]))).toEqual({
-      a: "Balasan, bukan postingan utama.",
       b: "Penulis ada di daftar blokir.",
       c: "Penulisnya akun BotThreads.",
       d: "Postingan terlalu lama.",

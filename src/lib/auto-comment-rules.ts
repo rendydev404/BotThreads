@@ -323,7 +323,6 @@ export function parseThreadsTime(raw: string | null): Date | null {
 export function candidateSkipReason(p: SearchPost, ctx: CandidateCtx): string | null {
   const author = p.username.toLowerCase();
   if (author === ctx.ownUsername.toLowerCase()) return "Postingan akun sendiri.";
-  if (p.isReply) return "Balasan, bukan postingan utama.";
   if (ctx.botUsernames?.has(author)) return "Penulisnya akun BotThreads.";
   if (ctx.blockList.has(author)) return "Penulis ada di daftar blokir.";
   if (!p.permalink) return "Tanpa tautan postingan.";
@@ -430,3 +429,48 @@ export function validateComment(raw: unknown): CommentCheck {
   if ((text.match(/[.!?]+(?=\s|$)/g) ?? []).length > 3) return { ok: false, reason: "Komentar terlalu panjang." };
   return { ok: true, text };
 }
+
+/* ------------------------------------------------------------------ gaya komentar */
+
+/**
+ * Sudut tanggapan per komentar. Dipilih di kode (bukan diserahkan ke AI) supaya komentar tidak selalu berakhir
+ * dengan pertanyaan: AI cenderung menutup dengan "kamu gimana?" bila dibiarkan.
+ */
+export const COMMENT_ANGLES = {
+  pernyataan: "Pernyataan tegas yang menanggapi poin utama postingan. Kalimat berita, TANPA tanda tanya.",
+  info: "Tambahkan informasi, fakta umum, atau konteks yang valid dan relevan yang belum disebut postingan. Hanya fakta yang sudah umum diketahui dan pasti benar; bila ragu, pilih sudut lain. TANPA tanda tanya.",
+  opini: "Sampaikan opini atau sudut pandang sendiri yang jelas, boleh beda sedikit dari postingan, dengan alasan singkat. TANPA tanda tanya.",
+  debat: "Bantah atau koreksi dengan sopan satu poin postingan yang lemah, berlebihan, atau keliru, lalu beri alasan atau contoh. Nada santai, tidak menyerang orangnya. Bila tidak ada yang layak dibantah, beri sudut pandang pembanding. TANPA tanda tanya.",
+  pengalaman: "Tanggapi dengan pengamatan atau contoh konkret yang wajar dari sudut akun ini (tanpa mengarang angka, nama, atau kejadian spesifik). TANPA tanda tanya.",
+  tanya: "Tanggapi isinya dulu dengan satu pernyataan, lalu tutup dengan satu pertanyaan spesifik yang memancing diskusi (bukan \"kamu gimana?\").",
+} as const;
+export type CommentAngle = keyof typeof COMMENT_ANGLES;
+
+/** Bobot: pertanyaan paling jarang (±10%). */
+const ANGLE_WEIGHTS: [CommentAngle, number][] = [
+  ["pernyataan", 22],
+  ["opini", 22],
+  ["info", 20],
+  ["debat", 16],
+  ["pengalaman", 10],
+  ["tanya", 10],
+];
+
+/**
+ * Pilih sudut komentar. `rand` di [0,1). Pertanyaan tidak dipilih bila salah satu dari 3 komentar terakhir sudah
+ * bertanya, dan sudut yang sama dengan komentar terakhir dihindari bila diketahui.
+ */
+export function pickCommentAngle(recent: readonly string[], rand: number = Math.random(), lastAngle?: CommentAngle | null): CommentAngle {
+  const askedLately = recent.slice(0, 3).some((t) => t.includes("?"));
+  const pool = ANGLE_WEIGHTS.filter(([a]) => !(a === "tanya" && askedLately) && a !== lastAngle);
+  const total = pool.reduce((n, [, w]) => n + w, 0);
+  let x = Math.min(Math.max(rand, 0), 0.999999) * total;
+  for (const [a, w] of pool) {
+    if (x < w) return a;
+    x -= w;
+  }
+  return pool[pool.length - 1][0];
+}
+
+/** Komentar sudut non-tanya tidak boleh ditutup tanda tanya. */
+export const angleMismatch = (angle: CommentAngle, text: string): boolean => angle !== "tanya" && /\?\s*\S{0,3}$/u.test(text.trim());
