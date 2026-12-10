@@ -9,6 +9,9 @@
  *   sendiri begitu webhook berjalan;
  * - komentar yang sudah tersimpan disaring dengan satu query, lalu sisanya disimpan lewat jalur webhook yang
  *   sama (dash_reply_webhook_ingest) sehingga aturannya identik.
+ * - komentar Auto Komentar yang terkirim 3 hari terakhir ikut dicek (sql/051), dengan jadwal yang sama, supaya
+ *   balasan orang untuk komentar kita di postingan orang lain dibalas balik. Ini tidak ikut berhenti saat webhook
+ *   akun berjalan, karena Meta belum tentu mengirim webhook untuk balasan di postingan orang lain.
  * Jadwal & tanda webhook disimpan di memori proses: setelah restart, postingan cukup dicek sekali lagi.
  */
 import { db, rpc, sqlTs, toDate } from "./supabase";
@@ -45,6 +48,8 @@ export interface PollTarget {
   mediaId: string;
   accountId: string;
   postedAt: Date;
+  /** "acmt" = komentar Auto Komentar kita (mediaId = ID komentar itu), bukan postingan dashboard. */
+  kind?: "acmt";
 }
 
 /** Postingan yang waktunya dicek, paling lama terlambat dulu, dibatasi `limit`. */
@@ -59,7 +64,7 @@ export function duePolls(
     .map((t) => {
       const interval = pollIntervalMs(Math.max(0, now - t.postedAt.getTime()));
       if (interval === null) return null;
-      const seen = webhookSeen.get(t.accountId);
+      const seen = t.kind === "acmt" ? undefined : webhookSeen.get(t.accountId);
       if (seen !== undefined && now - seen < WEBHOOK_QUIET_MS) return null;
       const dueAt = (lastPolled.get(t.mediaId) ?? 0) + interval;
       return dueAt <= now ? { t, late: now - dueAt } : null;
@@ -78,7 +83,7 @@ export function noteWebhookAccounts(accountIds: string[], now = Date.now()): voi
   for (const id of accountIds) webhookSeen.set(id, now);
 }
 
-interface RawReply {
+export interface RawReply {
   id?: string;
   text?: string;
   username?: string;
@@ -101,15 +106,19 @@ async function fetchConversation(mediaId: string, token: string): Promise<RawRep
   return out;
 }
 
-/** Balasan Threads -> bentuk yang sama dengan item webhook. */
+/**
+ * Balasan Threads -> bentuk yang sama dengan item webhook. `repliedTo` dikosongkan hanya bila balasan langsung ke
+ * postingan induknya; balasan untuk komentar Auto Komentar kita tetap membawa ID komentar itu.
+ */
 export function toWebhookReply(mediaId: string, r: RawReply): WebhookReply | null {
   if (!r.id || r.is_reply_owned_by_me) return null;
+  const root = r.root_post?.id || mediaId;
   const repliedTo = r.replied_to?.id ?? null;
   const at = r.timestamp ? new Date(r.timestamp) : null;
   return {
-    mediaId: r.root_post?.id || mediaId,
+    mediaId: root,
     commentId: r.id,
-    repliedTo: repliedTo && repliedTo !== mediaId ? repliedTo : null,
+    repliedTo: repliedTo && repliedTo !== root ? repliedTo : null,
     username: (r.username ?? "").trim(),
     text: (r.text ?? "").trim(),
     commentedAt: at && !Number.isNaN(at.getTime()) ? sqlTs(at) : null,
@@ -126,25 +135,56 @@ async function knownCommentIds(ids: string[]): Promise<Set<string>> {
   return known;
 }
 
-const missingSchema = (err: unknown) => /dash_reply_poll_targets|PGRST202|42883/.test(err instanceof Error ? err.message : String(err));
+/**
+ * Di bawah komentar Auto Komentar, hanya balasan yang ditujukan ke komentar kita atau ke balasan kita sendiri
+ * yang diteruskan (obrolan orang lain di bawahnya tidak perlu dikirim ke database tiap putaran).
+ */
+export function repliesToMe(rootId: string, raw: RawReply[]): RawReply[] {
+  const mine = new Set([rootId, ...raw.filter((r) => r.is_reply_owned_by_me && r.id).map((r) => r.id as string)]);
+  return raw.filter((r) => !r.is_reply_owned_by_me && !!r.replied_to?.id && mine.has(r.replied_to.id));
+}
+
+const missingSchema = (err: unknown) =>
+  /dash_reply_poll_targets|dash_acmt_reply_poll_targets|PGRST202|42883/.test(err instanceof Error ? err.message : String(err));
+
+type TargetRow = { mediaId: string; accountId: string; postedAt: string };
+
+/** Komentar Auto Komentar yang perlu dicek; sql/051 belum dipasang = kosong, polling postingan tetap jalan. */
+async function acmtTargets(since: Date, counts: Counts): Promise<TargetRow[]> {
+  try {
+    return await rpc<TargetRow[]>("dash_acmt_reply_poll_targets", { p_since: sqlTs(since), p_limit: MAX_TARGETS });
+  } catch (err) {
+    if (!missingSchema(err)) throw err;
+    bump(counts, "pollingAutoKomentarBelumDipasang");
+    return [];
+  }
+}
 
 /** Satu putaran polling; dipanggil penerbit sebelum runReplies. */
 export async function runReplyPolling(now: Date, deadline: number, counts: Counts): Promise<void> {
-  let rows: { mediaId: string; accountId: string; postedAt: string }[];
+  const since = new Date(now.getTime() - POLL_WINDOW_MS);
+  let rows: TargetRow[];
+  let acmt: TargetRow[];
   try {
-    rows = await rpc("dash_reply_poll_targets", { p_since: sqlTs(new Date(now.getTime() - POLL_WINDOW_MS)), p_limit: MAX_TARGETS });
+    [rows, acmt] = await Promise.all([
+      rpc<TargetRow[]>("dash_reply_poll_targets", { p_since: sqlTs(since), p_limit: MAX_TARGETS }),
+      acmtTargets(since, counts),
+    ]);
   } catch (err) {
     if (missingSchema(err)) return bump(counts, "pollingBelumDipasang");
     throw err;
   }
   const due = duePolls(
-    rows.map((r) => ({ mediaId: r.mediaId, accountId: r.accountId, postedAt: toDate(r.postedAt) })),
+    [
+      ...rows.map((r): PollTarget => ({ mediaId: r.mediaId, accountId: r.accountId, postedAt: toDate(r.postedAt) })),
+      ...acmt.map((r): PollTarget => ({ mediaId: r.mediaId, accountId: r.accountId, postedAt: toDate(r.postedAt), kind: "acmt" })),
+    ],
     now.getTime(),
     lastPolled,
     webhookSeen
   );
   // Buang jadwal postingan yang sudah keluar dari jendela supaya peta tidak tumbuh terus.
-  const live = new Set(rows.map((r) => r.mediaId));
+  const live = new Set([...rows, ...acmt].map((r) => r.mediaId));
   for (const id of lastPolled.keys()) if (!live.has(id)) lastPolled.delete(id);
   if (!due.length) return;
 
@@ -167,9 +207,10 @@ export async function runReplyPolling(now: Date, deadline: number, counts: Count
       const token = tokens.get(account.id);
       if (!token) continue;
       try {
-        const raw = await fetchConversation(t.mediaId, token);
+        const fetched = await fetchConversation(t.mediaId, token);
         lastPolled.set(t.mediaId, Date.now());
-        bump(counts, "pollingPostingan");
+        bump(counts, t.kind === "acmt" ? "pollingAutoKomentar" : "pollingPostingan");
+        const raw = t.kind === "acmt" ? repliesToMe(t.mediaId, fetched) : fetched;
         const items = raw.map((r) => toWebhookReply(t.mediaId, r)).filter((x): x is WebhookReply => x !== null);
         if (!items.length) continue;
         const known = await knownCommentIds(items.map((i) => i.commentId));

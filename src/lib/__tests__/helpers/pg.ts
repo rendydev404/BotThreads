@@ -144,8 +144,12 @@ export async function pgRpc<T>(db: TestDb, fn: string, args: Record<string, unkn
     if (isPlainObject(v) || (Array.isArray(v) && v.some(isPlainObject))) return JSON.stringify(v);
     return v;
   });
+  const call = `${fn}(${keys.map((k, i) => `${k} => $${i + 1}`).join(", ")})`;
   try {
-    const res = await db.query<{ r: T }>(`SELECT ${fn}(${keys.map((k, i) => `${k} => $${i + 1}`).join(", ")}) AS r`, values);
+    // RETURNS TABLE / SETOF: PostgREST mengembalikan larik baris.
+    const setof = (await db.query<{ s: boolean }>(`SELECT bool_or(proretset) AS s FROM pg_proc WHERE proname = $1`, [fn])).rows[0]?.s;
+    if (setof) return (await db.query(`SELECT * FROM ${call}`, values)).rows as T;
+    const res = await db.query<{ r: T }>(`SELECT ${call} AS r`, values);
     return res.rows[0].r;
   } catch (err) {
     // Bentuk pesan sama dengan `must()` di supabase.ts, supaya deteksi galat (kode SQLSTATE) ikut teruji.

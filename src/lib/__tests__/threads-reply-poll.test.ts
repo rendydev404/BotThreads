@@ -4,7 +4,7 @@ vi.mock("../supabase", () => ({ db: () => ({}), rpc: vi.fn(), sqlTs: (d: Date) =
 vi.mock("../threads-publisher", () => ({ accessTokenFor: vi.fn() }));
 vi.mock("../threads-replies", () => ({ ingestWebhook: vi.fn() }));
 
-import { WEBHOOK_QUIET_MS, duePolls, pollIntervalMs, toWebhookReply, type PollTarget } from "../threads-reply-poll";
+import { WEBHOOK_QUIET_MS, duePolls, pollIntervalMs, repliesToMe, toWebhookReply, type PollTarget } from "../threads-reply-poll";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -44,6 +44,12 @@ describe("duePolls", () => {
     expect(duePolls([target("m1", HOUR, "a1")], NOW, new Map(), seen)).toHaveLength(1);
   });
 
+  it("komentar Auto Komentar tetap di-polling walau webhook akun berjalan", () => {
+    const seen = new Map([["a1", NOW - HOUR]]);
+    const acmt: PollTarget = { ...target("rc1", HOUR, "a1"), kind: "acmt" };
+    expect(duePolls([target("m1", HOUR, "a1"), acmt], NOW, new Map(), seen).map((t) => t.mediaId)).toEqual(["rc1"]);
+  });
+
   it("dibatasi per putaran, yang paling lama terlambat dulu, di luar 3 hari diabaikan", () => {
     const polled = new Map([
       ["baru", NOW - 6 * MIN],
@@ -65,5 +71,25 @@ describe("toWebhookReply", () => {
   it("balasan milik akun sendiri atau tanpa id dilewati", () => {
     expect(toWebhookReply("m1", { id: "c3", is_reply_owned_by_me: true })).toBeNull();
     expect(toWebhookReply("m1", { text: "x" })).toBeNull();
+  });
+
+  it("balasan untuk komentar Auto Komentar kita membawa repliedTo walau berbeda dari ID yang di-polling", () => {
+    expect(toWebhookReply("rc1", { id: "b1", text: "masa", username: "w", replied_to: { id: "rc1" }, root_post: { id: "mx" } })).toMatchObject({
+      mediaId: "mx",
+      repliedTo: "rc1",
+    });
+  });
+});
+
+describe("repliesToMe", () => {
+  it("hanya balasan untuk komentar kita atau balasan kita sendiri", () => {
+    const raw = [
+      { id: "a", replied_to: { id: "rc1" } },
+      { id: "b", replied_to: { id: "a" } },
+      { id: "mine", replied_to: { id: "a" }, is_reply_owned_by_me: true },
+      { id: "c", replied_to: { id: "mine" } },
+      { id: "d" },
+    ];
+    expect(repliesToMe("rc1", raw).map((r) => r.id)).toEqual(["a", "c"]);
   });
 });

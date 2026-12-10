@@ -4,6 +4,8 @@
  * Meta diperiksa, komentar dibalas tepat sekali, komentar sendiri/spam dan balasan untuk komentar orang lain tidak
  * dibalas, balasan untuk balasan AI dilanjutkan dengan riwayat obrolan (dibatasi), saklar per akun dihormati, dan jeda
  * antar-balasan per akun berlaku. Tidak ada polling ke Threads.
+ * Ditambah sql/051: balasan untuk komentar Auto Komentar kita di postingan orang lain dibalas balik (webhook dan
+ * polling), mengikuti saklar Auto Komentar.
  */
 import { createHmac } from "node:crypto";
 import fs from "node:fs";
@@ -18,7 +20,12 @@ const h = vi.hoisted(() => ({
   ai: { balas: true, teks: "Wkwk sama, aku juga gitu tiap Senin 😅", alasan: "" },
   later: [] as (() => unknown)[],
 }));
-vi.mock("@supabase/supabase-js", async () => (await import("./helpers/pg")).supabaseMock(() => h.db as TestDb));
+// Polling membaca token akun langsung dari tabel.
+vi.mock("@supabase/supabase-js", async () =>
+  (await import("./helpers/pg")).supabaseMock(() => h.db as TestDb, undefined, {
+    ThreadsAccount: `SELECT id, username, "workspaceId", "threadsUserId", "accessToken", "accessExpiresAt", "needsReconnect", "updatedAt" FROM "ThreadsAccount" ORDER BY id`,
+  })
+);
 vi.mock("@/lib/gemini", async (original) => ({
   ...(await original<typeof import("@/lib/gemini")>()),
   generateWithFailover: vi.fn(async () => ({ text: "", json: h.ai, model: "uji" })),
@@ -36,6 +43,7 @@ import { NextRequest } from "next/server";
 import { bootDb, useTestSupabaseEnv } from "./helpers/pg";
 import { encryptThreadsToken } from "../threads-token";
 import { cleanReply, parseWebhook, runReplies, validSignature } from "../threads-replies";
+import { runReplyPolling } from "../threads-reply-poll";
 import { GET as verify, POST as webhook } from "@/app/api/webhooks/threads/route";
 
 const REPO = path.resolve(__dirname, "../../..");
@@ -43,7 +51,7 @@ let db: TestDb;
 const NOW = new Date("2026-10-19T03:00:00Z");
 const rows = async <T>(sql: string): Promise<T[]> => (await db.query<T>(sql)).rows;
 
-const api = { calls: [] as { url: string; body: string }[] };
+const api = { calls: [] as { url: string; body: string }[], conversation: {} as Record<string, unknown[]> };
 function fakeFetch(input: string | URL, init?: RequestInit): Promise<Response> {
   const url = String(input);
   const body = init?.body ? String(init.body) : "";
@@ -52,6 +60,7 @@ function fakeFetch(input: string | URL, init?: RequestInit): Promise<Response> {
   if (url.endsWith("/threads") && init?.method === "POST") return json({ id: `c-${api.calls.length}` });
   if (url.endsWith("/threads_publish")) return json({ id: `r-${api.calls.length}` });
   if (url.includes("fields=status")) return json({ status: "FINISHED" });
+  if (url.includes("/conversation?")) return json({ data: api.conversation[url.split("/conversation?")[0].split("/").pop()!] ?? [] });
   return json({ error: { message: "tak dikenal" } }, 404);
 }
 
@@ -68,20 +77,29 @@ beforeAll(async () => {
     CREATE TABLE "DashboardAuditLog" (id bigserial, "workspaceId" text, actor text, action text, target text, detail jsonb, "createdAt" timestamp(3));
   `);
   // Dipasang dua kali: harus idempoten.
-  for (const f of ["sql/023_threads_replies.sql", "sql/024_threads_reply_webhook.sql", "sql/025_threads_reply_thread.sql"]) {
+  const install = async (f: string) => {
     const sql = fs.readFileSync(path.join(REPO, f), "utf8");
     for (let i = 0; i < 2; i++) await db.exec(sql);
+  };
+  for (const f of ["sql/023_threads_replies.sql", "sql/024_threads_reply_webhook.sql", "sql/025_threads_reply_thread.sql", "sql/043_auto_comment.sql", "sql/044_reply_poll.sql"]) {
+    await install(f);
   }
+  // Kolom sql/046 yang dipakai dash_reply_overview, lalu sql/051 (menggantikan ingest & klaim untuk semua uji di bawah).
+  await db.exec(`ALTER TABLE "ThreadsComment" ADD COLUMN IF NOT EXISTS hidden boolean NOT NULL DEFAULT false,
+                 ADD COLUMN IF NOT EXISTS "manualReply" boolean NOT NULL DEFAULT false`);
+  await install("sql/051_auto_comment_reply_back.sql");
 });
 
 beforeEach(async () => {
   api.calls = [];
+  api.conversation = {};
   h.later = [];
   h.ai = { balas: true, teks: "Wkwk sama, aku juga gitu tiap Senin 😅", alasan: "" };
   vi.stubGlobal("fetch", vi.fn(fakeFetch));
   await db.exec(`
     DELETE FROM "ThreadsComment"; DELETE FROM "ThreadsReplySetting"; DELETE FROM "AutopilotConfig";
     DELETE FROM "PostDispatch"; DELETE FROM "ScheduledPost"; DELETE FROM "SocialAccount"; DELETE FROM "ThreadsAccount";
+    DELETE FROM "BtAutoCommentTarget"; DELETE FROM "BtAutoCommentSetting"; DELETE FROM "BtAutoCommentConfig";
     INSERT INTO "ThreadsAccount" (id, "workspaceId", username, "displayName", "threadsUserId", "accessToken", "accessExpiresAt", "updatedAt")
       VALUES ('ta1', 'w1', 'akun', 'Akun', '1789', '${encryptThreadsToken("token-asli")}', '2026-12-31', '2026-10-19T02:00:00');
     INSERT INTO "SocialAccount" (id, "outletId", "threadsAccountId") VALUES ('sa1', 'o1', 'ta1');
@@ -246,6 +264,92 @@ describe("lanjutan obrolan", () => {
     );
     expect(all.map((r) => r.status)).toEqual(["DIBALAS", "DIBALAS", "DIBALAS", "DIBALAS", "DIBALAS", "DILEWATI"]);
     expect(all[5]).toMatchObject({ commentId: "t5", depth: 5, error: "Obrolan sudah panjang, tidak dibalas lagi." });
+  });
+});
+
+describe("balas balik Auto Komentar", () => {
+  const lastPrompt = () => {
+    const calls = vi.mocked(generateWithFailover).mock.calls;
+    return (calls[calls.length - 1][0].contents[0].parts[0] as { text: string }).text;
+  };
+  const replyIdOf = async (commentId: string) =>
+    (await rows<{ replyId: string }>(`SELECT "replyId" FROM "ThreadsComment" WHERE "commentId" = '${commentId}'`))[0].replyId;
+  const skipGap = () => db.exec(`UPDATE "ThreadsComment" SET "repliedAt" = "repliedAt" - interval '1 minute' WHERE "repliedAt" IS NOT NULL`);
+
+  beforeEach(async () => {
+    // Komentar otomatis kita (rc1) di postingan orang lain (mx milik @penulis). Balas komentar postingan sendiri MATI:
+    // balas balik mengikuti saklar Auto Komentar.
+    await db.exec(`
+      INSERT INTO "ThreadsReplySetting" ("accountId", "workspaceId", aktif) VALUES ('ta1', 'w1', false);
+      INSERT INTO "BtAutoCommentConfig" ("workspaceId", aktif) VALUES ('w1', true);
+      INSERT INTO "BtAutoCommentSetting" ("accountId", "workspaceId", mode) VALUES ('ta1', 'w1', 'OTOMATIS');
+      INSERT INTO "BtAutoCommentTarget" (id, "workspaceId", "accountId", "mediaId", "authorUsername", excerpt, status,
+                                         "replyText", "replyId", "replyPermalink", "sentAt")
+        VALUES ('ac1', 'w1', 'ta1', 'mx', 'penulis', 'Kopi susu jelas lebih enak dari kopi hitam', 'TERKIRIM',
+                'Kopi hitam pagi-pagi justru bikin melek, susu malah bikin ngantuk', 'rc1', 'https://threads.net/@akun/post/rc1',
+                '2026-10-19T02:00:00');
+    `);
+  });
+
+  it("balasan untuk komentar otomatis dibalas, dengan konteks postingan orang lain + komentar kita", async () => {
+    h.ai = { balas: true, teks: "Haha bisa jadi, tergantung jam tidurnya juga sih", alasan: "" };
+    await deliver(payload("b1", { media: "mx", repliedTo: "rc1", username: "penulis", text: "Masa sih? Aku malah deg-degan minum hitam" }));
+    const row = (await rows<{ status: string; autoCommentId: string; dispatchId: string | null; depth: number; replyText: string }>(
+      `SELECT status, "autoCommentId", "dispatchId", depth, "replyText" FROM "ThreadsComment" WHERE "commentId" = 'b1'`
+    ))[0];
+    expect(row).toMatchObject({ status: "DIBALAS", autoCommentId: "ac1", dispatchId: null, depth: 0 });
+    const create = new URLSearchParams(api.calls.find((c) => c.url.endsWith("/1789/threads"))!.body);
+    expect(create.get("reply_to_id")).toBe("b1");
+    const prompt = lastPrompt();
+    expect(prompt).toContain(`<postingan dari="@penulis" milik="orang lain">Kopi susu jelas lebih enak dari kopi hitam</postingan>`);
+    expect(prompt).toContain("<komentar_anda>Kopi hitam pagi-pagi justru bikin melek, susu malah bikin ngantuk</komentar_anda>");
+    expect(prompt).toContain("Masa sih? Aku malah deg-degan minum hitam");
+
+    const overview = (await rows<{ o: { items: { releaseUrl: string; autoComment: boolean }[] } }>(
+      `SELECT dash_reply_overview(ARRAY['ta1'], 10, '2026-10-19T03:00:00') AS o`
+    ))[0].o;
+    expect(overview.items[0]).toMatchObject({ releaseUrl: "https://threads.net/@akun/post/rc1", autoComment: true });
+  });
+
+  it("lanjutan obrolan di bawah komentar otomatis ikut dibalas, dengan riwayat", async () => {
+    await deliver(payload("b1", { media: "mx", repliedTo: "rc1", text: "Masa sih?" }));
+    await skipGap();
+    h.ai = { balas: true, teks: "Coba deh seminggu, nanti cerita", alasan: "" };
+    await deliver(payload("b2", { media: "mx", repliedTo: await replyIdOf("b1"), text: "Oke nanti aku coba" }));
+    const row = (await rows<{ status: string; autoCommentId: string; depth: number }>(
+      `SELECT status, "autoCommentId", depth FROM "ThreadsComment" WHERE "commentId" = 'b2'`
+    ))[0];
+    expect(row).toEqual({ status: "DIBALAS", autoCommentId: "ac1", depth: 1 });
+    expect(lastPrompt()).toContain("<obrolan>");
+    expect(lastPrompt()).toContain("<komentar_anda>");
+  });
+
+  it("tidak dibalas: Auto Komentar akun MATI, balasan untuk orang lain di bawah postingan itu, balasan akun sendiri", async () => {
+    await deliver(payload("x-lain", { media: "mx", repliedTo: "komentar-orang" }));
+    await deliver(payload("x-induk", { media: "mx" }));
+    await deliver(payload("x-sendiri", { media: "mx", repliedTo: "rc1", username: "akun" }));
+    await db.exec(`UPDATE "BtAutoCommentSetting" SET mode = 'MATI'`);
+    await deliver(payload("x-mati", { media: "mx", repliedTo: "rc1" }));
+    expect(await statuses()).toEqual([]);
+    expect(api.calls).toEqual([]);
+  });
+
+  it("polling: balasan di bawah komentar otomatis ditemukan lewat /conversation lalu dibalas", async () => {
+    api.conversation.rc1 = [
+      { id: "p1", text: "Setuju sama kamu", username: "warga", timestamp: "2026-10-19T02:30:00+0000", replied_to: { id: "rc1" }, root_post: { id: "mx" } },
+      // Obrolan orang lain di bawahnya dan balasan kita sendiri tidak ikut disimpan.
+      { id: "p2", text: "Kamu siapa", username: "warga2", replied_to: { id: "p1" }, root_post: { id: "mx" } },
+      { id: "rc9", text: "milikku", username: "akun", replied_to: { id: "rc1" }, root_post: { id: "mx" }, is_reply_owned_by_me: true },
+    ];
+    const counts: Record<string, number> = {};
+    await runReplyPolling(NOW, Date.now() + 30_000, counts);
+    expect(counts.pollingAutoKomentar).toBe(1);
+    expect(api.calls.some((c) => c.url.includes("/rc1/conversation?"))).toBe(true);
+    expect((await rows<{ commentId: string; status: string; autoCommentId: string }>(
+      `SELECT "commentId", status, "autoCommentId" FROM "ThreadsComment"`
+    ))).toEqual([{ commentId: "p1", status: "BARU", autoCommentId: "ac1" }]);
+    await runReplies(NOW, Date.now() + 30_000, {});
+    expect((await statuses())[0]).toMatchObject({ commentId: "p1", status: "DIBALAS" });
   });
 });
 
