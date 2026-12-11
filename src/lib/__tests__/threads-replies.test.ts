@@ -51,7 +51,7 @@ let db: TestDb;
 const NOW = new Date("2026-10-19T03:00:00Z");
 const rows = async <T>(sql: string): Promise<T[]> => (await db.query<T>(sql)).rows;
 
-const api = { calls: [] as { url: string; body: string }[], conversation: {} as Record<string, unknown[]> };
+const api = { calls: [] as { url: string; body: string }[], conversation: {} as Record<string, unknown[]>, replies: {} as Record<string, unknown[]> };
 function fakeFetch(input: string | URL, init?: RequestInit): Promise<Response> {
   const url = String(input);
   const body = init?.body ? String(init.body) : "";
@@ -61,6 +61,7 @@ function fakeFetch(input: string | URL, init?: RequestInit): Promise<Response> {
   if (url.endsWith("/threads_publish")) return json({ id: `r-${api.calls.length}` });
   if (url.includes("fields=status")) return json({ status: "FINISHED" });
   if (url.includes("/conversation?")) return json({ data: api.conversation[url.split("/conversation?")[0].split("/").pop()!] ?? [] });
+  if (url.includes("/replies?")) return json({ data: api.replies[url.split("/replies?")[0].split("/").pop()!] ?? [] });
   return json({ error: { message: "tak dikenal" } }, 404);
 }
 
@@ -93,6 +94,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   api.calls = [];
   api.conversation = {};
+  api.replies = {};
   h.later = [];
   h.ai = { balas: true, teks: "Wkwk sama, aku juga gitu tiap Senin 😅", alasan: "" };
   vi.stubGlobal("fetch", vi.fn(fakeFetch));
@@ -334,17 +336,19 @@ describe("balas balik Auto Komentar", () => {
     expect(api.calls).toEqual([]);
   });
 
-  it("polling: balasan di bawah komentar otomatis ditemukan lewat /conversation lalu dibalas", async () => {
-    api.conversation.rc1 = [
-      { id: "p1", text: "Setuju sama kamu", username: "warga", timestamp: "2026-10-19T02:30:00+0000", replied_to: { id: "rc1" }, root_post: { id: "mx" } },
-      // Obrolan orang lain di bawahnya dan balasan kita sendiri tidak ikut disimpan.
-      { id: "p2", text: "Kamu siapa", username: "warga2", replied_to: { id: "p1" }, root_post: { id: "mx" } },
-      { id: "rc9", text: "milikku", username: "akun", replied_to: { id: "rc1" }, root_post: { id: "mx" }, is_reply_owned_by_me: true },
+  it("polling: balasan di bawah komentar otomatis ditemukan lewat /replies lalu dibalas", async () => {
+    // Bentuk /replies Threads: tanpa root_post; /conversation untuk ID komentar selalu kosong.
+    api.replies.rc1 = [
+      { id: "p1", text: "Setuju sama kamu", username: "warga", timestamp: "2026-10-19T02:30:00+0000", has_replies: true },
+      // Balasan kita sendiri tidak ikut disimpan; obrolan orang lain di bawah balasan orang tidak diambil.
+      { id: "rc9", text: "milikku", username: "akun", is_reply_owned_by_me: true },
     ];
+    api.replies.p1 = [{ id: "p2", text: "Kamu siapa", username: "warga2" }];
     const counts: Record<string, number> = {};
     await runReplyPolling(NOW, Date.now() + 30_000, counts);
     expect(counts.pollingAutoKomentar).toBe(1);
-    expect(api.calls.some((c) => c.url.includes("/rc1/conversation?"))).toBe(true);
+    expect(api.calls.some((c) => c.url.includes("/rc1/replies?"))).toBe(true);
+    expect(api.calls.some((c) => c.url.includes("/p1/replies?") || c.url.includes("/rc1/conversation?"))).toBe(false);
     expect((await rows<{ commentId: string; status: string; autoCommentId: string }>(
       `SELECT "commentId", status, "autoCommentId" FROM "ThreadsComment"`
     ))).toEqual([{ commentId: "p1", status: "BARU", autoCommentId: "ac1" }]);

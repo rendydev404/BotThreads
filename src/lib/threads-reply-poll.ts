@@ -12,6 +12,8 @@
  * - komentar Auto Komentar yang terkirim 3 hari terakhir ikut dicek (sql/051), dengan jadwal yang sama, supaya
  *   balasan orang untuk komentar kita di postingan orang lain dibalas balik. Ini tidak ikut berhenti saat webhook
  *   akun berjalan, karena Meta belum tentu mengirim webhook untuk balasan di postingan orang lain.
+ *   Untuk ID komentar, /conversation selalu kosong, jadi dipakai /replies: balasan langsung untuk komentar kita, lalu
+ *   turun ke balasan kita sendiri yang punya balasan (lanjutan obrolan).
  * Jadwal & tanda webhook disimpan di memori proses: setelah restart, postingan cukup dicek sekali lagi.
  */
 import { db, rpc, sqlTs, toDate } from "./supabase";
@@ -29,7 +31,9 @@ const MAX_TARGETS = 300;
 const MAX_POSTS_PER_RUN = 40;
 const CONCURRENCY = 6;
 const MAX_PAGES = 2;
-const FIELDS = "id,text,username,timestamp,replied_to,root_post,is_reply_owned_by_me";
+const FIELDS = "id,text,username,timestamp,replied_to,root_post,is_reply_owned_by_me,has_replies";
+/** Batas panggilan /replies per komentar Auto Komentar (komentar kita + balasan-balasan kita di bawahnya). */
+const MAX_REPLY_CALLS = 6;
 
 type Counts = Record<string, number>;
 const bump = (c: Counts, k: string, n = 1) => {
@@ -91,6 +95,7 @@ export interface RawReply {
   replied_to?: { id?: string };
   root_post?: { id?: string };
   is_reply_owned_by_me?: boolean;
+  has_replies?: boolean;
 }
 
 async function fetchConversation(mediaId: string, token: string): Promise<RawReply[]> {
@@ -107,13 +112,58 @@ async function fetchConversation(mediaId: string, token: string): Promise<RawRep
 }
 
 /**
+ * Balasan di bawah komentar kita (ID komentar, bukan postingan): /replies untuk komentar itu, lalu untuk tiap balasan
+ * kita sendiri yang punya balasan, paling banyak `maxCalls` panggilan. `replied_to` diisi dari induknya bila kosong.
+ */
+export async function fetchReplyTree(
+  commentId: string,
+  getReplies: (id: string) => Promise<RawReply[]>,
+  maxCalls = MAX_REPLY_CALLS
+): Promise<RawReply[]> {
+  const out: RawReply[] = [];
+  const queue = [commentId];
+  for (let calls = 0; queue.length && calls < maxCalls; calls++) {
+    const parent = queue.shift() as string;
+    for (const r of await getReplies(parent)) {
+      const item = r.replied_to?.id ? r : { ...r, replied_to: { id: parent } };
+      out.push(item);
+      if (item.is_reply_owned_by_me && item.has_replies && item.id) queue.push(item.id);
+    }
+  }
+  return out;
+}
+
+async function fetchReplies(id: string, token: string): Promise<RawReply[]> {
+  const res = await fetch(`${API}/${id}/replies?${new URLSearchParams({ fields: FIELDS, access_token: token })}`, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    cache: "no-store",
+  });
+  const body = (await res.json().catch(() => ({}))) as { data?: RawReply[]; error?: { message?: string } };
+  if (!res.ok || body.error) throw new Error(body.error?.message || `Threads API error (${res.status})`);
+  return body.data ?? [];
+}
+
+/**
  * Balasan Threads -> bentuk yang sama dengan item webhook. `repliedTo` dikosongkan hanya bila balasan langsung ke
  * postingan induknya; balasan untuk komentar Auto Komentar kita tetap membawa ID komentar itu.
  */
-export function toWebhookReply(mediaId: string, r: RawReply): WebhookReply | null {
+export function toWebhookReply(mediaId: string, r: RawReply, kind?: PollTarget["kind"]): WebhookReply | null {
   if (!r.id || r.is_reply_owned_by_me) return null;
   const root = r.root_post?.id || mediaId;
   const repliedTo = r.replied_to?.id ?? null;
+  // Di bawah komentar Auto Komentar, `mediaId` adalah komentar kita, bukan postingan: balasan untuknya wajib membawa
+  // repliedTo (dicocokkan ke komentar otomatis), walau /replies tidak mengirim root_post.
+  if (kind === "acmt") {
+    const at = r.timestamp ? new Date(r.timestamp) : null;
+    return {
+      mediaId: root,
+      commentId: r.id,
+      repliedTo: repliedTo && repliedTo !== r.root_post?.id ? repliedTo : null,
+      username: (r.username ?? "").trim(),
+      text: (r.text ?? "").trim(),
+      commentedAt: at && !Number.isNaN(at.getTime()) ? sqlTs(at) : null,
+    };
+  }
   const at = r.timestamp ? new Date(r.timestamp) : null;
   return {
     mediaId: root,
@@ -207,11 +257,14 @@ export async function runReplyPolling(now: Date, deadline: number, counts: Count
       const token = tokens.get(account.id);
       if (!token) continue;
       try {
-        const fetched = await fetchConversation(t.mediaId, token);
+        const fetched =
+          t.kind === "acmt"
+            ? await fetchReplyTree(t.mediaId, (id) => fetchReplies(id, token))
+            : await fetchConversation(t.mediaId, token);
         lastPolled.set(t.mediaId, Date.now());
         bump(counts, t.kind === "acmt" ? "pollingAutoKomentar" : "pollingPostingan");
         const raw = t.kind === "acmt" ? repliesToMe(t.mediaId, fetched) : fetched;
-        const items = raw.map((r) => toWebhookReply(t.mediaId, r)).filter((x): x is WebhookReply => x !== null);
+        const items = raw.map((r) => toWebhookReply(t.mediaId, r, t.kind)).filter((x): x is WebhookReply => x !== null);
         if (!items.length) continue;
         const known = await knownCommentIds(items.map((i) => i.commentId));
         const fresh = items.filter((i) => !known.has(i.commentId));

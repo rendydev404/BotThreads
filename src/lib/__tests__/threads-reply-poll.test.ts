@@ -4,7 +4,7 @@ vi.mock("../supabase", () => ({ db: () => ({}), rpc: vi.fn(), sqlTs: (d: Date) =
 vi.mock("../threads-publisher", () => ({ accessTokenFor: vi.fn() }));
 vi.mock("../threads-replies", () => ({ ingestWebhook: vi.fn() }));
 
-import { WEBHOOK_QUIET_MS, duePolls, pollIntervalMs, repliesToMe, toWebhookReply, type PollTarget } from "../threads-reply-poll";
+import { WEBHOOK_QUIET_MS, duePolls, fetchReplyTree, pollIntervalMs, repliesToMe, toWebhookReply, type PollTarget } from "../threads-reply-poll";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -78,6 +78,46 @@ describe("toWebhookReply", () => {
       mediaId: "mx",
       repliedTo: "rc1",
     });
+  });
+});
+
+describe("toWebhookReply untuk Auto Komentar", () => {
+  it("tanpa root_post (bentuk /replies), repliedTo tetap komentar kita", () => {
+    expect(toWebhookReply("rc1", { id: "b1", text: "setuju", username: "w", replied_to: { id: "rc1" } }, "acmt")).toMatchObject({
+      mediaId: "rc1",
+      commentId: "b1",
+      repliedTo: "rc1",
+    });
+    expect(toWebhookReply("rc1", { id: "b2", replied_to: { id: "rc1" }, root_post: { id: "mx" } }, "acmt")).toMatchObject({ mediaId: "mx", repliedTo: "rc1" });
+    expect(toWebhookReply("rc1", { id: "b3", is_reply_owned_by_me: true }, "acmt")).toBeNull();
+  });
+});
+
+describe("fetchReplyTree", () => {
+  it("ambil /replies komentar kita, turun hanya ke balasan kita yang punya balasan, isi replied_to dari induk", async () => {
+    const tree: Record<string, { id: string; is_reply_owned_by_me?: boolean; has_replies?: boolean; replied_to?: { id: string } }[]> = {
+      rc1: [{ id: "a", has_replies: true }, { id: "mine", is_reply_owned_by_me: true, has_replies: true }],
+      mine: [{ id: "c" }],
+      a: [{ id: "tidak-diambil" }],
+    };
+    const calls: string[] = [];
+    const out = await fetchReplyTree("rc1", async (id) => {
+      calls.push(id);
+      return tree[id] ?? [];
+    });
+    expect(calls).toEqual(["rc1", "mine"]);
+    expect(out.map((r) => [r.id, r.replied_to?.id])).toEqual([["a", "rc1"], ["mine", "rc1"], ["c", "mine"]]);
+    expect(repliesToMe("rc1", out).map((r) => r.id)).toEqual(["a", "c"]);
+  });
+
+  it("berhenti di batas panggilan", async () => {
+    const calls: string[] = [];
+    await fetchReplyTree("r0", async (id) => {
+      calls.push(id);
+      const n = Number(id.slice(1)) + 1;
+      return [{ id: `r${n}`, is_reply_owned_by_me: true, has_replies: true }];
+    }, 3);
+    expect(calls).toEqual(["r0", "r1", "r2"]);
   });
 });
 
