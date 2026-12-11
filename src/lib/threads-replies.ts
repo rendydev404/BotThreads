@@ -17,6 +17,7 @@
 import { VOICE_STYLES, type VoiceStyle } from "./autopilot-types";
 import { generateWithFailover, type GeminiSchema } from "./gemini";
 import { HUMAN_VOICE, dropDashes } from "./human-voice";
+import { LANG_NAMES, detectLanguage, matchesLanguage } from "./reply-language";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { db, rpc, sqlTs } from "./supabase";
 import { clipChars } from "./threads-text";
@@ -213,7 +214,11 @@ type PromptJob = Pick<ReplyJob, "username" | "text" | "postText" | "brief" | "vo
 
 /** Isi prompt balasan (murni, diuji). */
 export function replyPrompt(job: PromptJob): string {
-  const voice = job.voiceStyle && VOICE_STYLES[job.voiceStyle] ? VOICE_STYLES[job.voiceStyle].hint : null;
+  // Komentar berbahasa asing: gaya sapaan akun (mis. gue/lo) dimatikan dan bahasanya diwajibkan, karena keduanya
+  // bertabrakan dan gaya sapaan selalu menang (balasan Jepang/Inggris jadi berbahasa Indonesia).
+  const lang = detectLanguage(job.text);
+  const foreign = lang && lang !== "id" ? LANG_NAMES[lang] : null;
+  const voice = !foreign && job.voiceStyle && VOICE_STYLES[job.voiceStyle] ? VOICE_STYLES[job.voiceStyle].hint : null;
   const me = clean(job.account.username ?? job.account.displayName, 40);
   const history = (job.history ?? [])
     .flatMap((t) => [`@${clean(t.username ?? "pengguna", 40)}: ${clean(t.text, 300)}`, t.replyText ? `@${me} (Anda): ${clean(t.replyText, 300)}` : null])
@@ -224,6 +229,9 @@ export function replyPrompt(job: PromptJob): string {
     `AKUN: @${job.account.username ?? job.account.displayName}`,
     job.brief ? `TEMA AKUN: ${clean(job.brief, 1200)}` : null,
     voice ? `GAYA SAPAAN (wajib): ${voice}` : null,
+    foreign
+      ? `BAHASA BALASAN (wajib, mengalahkan aturan gaya lain): bahasa ${foreign}, sama dengan bahasa <komentar>. Jangan pakai bahasa Indonesia.`
+      : null,
     ac
       ? `<postingan dari="@${clean(ac.author ?? "pengguna", 40)}" milik="orang lain">${clean(job.postText ?? "", 500)}</postingan>`
       : `<postingan>${clean(job.postText ?? "", 500)}</postingan>`,
@@ -238,21 +246,30 @@ export function replyPrompt(job: PromptJob): string {
 
 export async function draftReply(job: PromptJob): Promise<Draft> {
   const prompt = replyPrompt(job);
-  const reply = await generateWithFailover({
-    system: REPLY_SYSTEM,
-    contents: [{ role: "user", parts: [{ text: prompt }] }],
-    temperature: 0.95,
-    maxOutputTokens: 300,
-    timeoutMs: 15_000,
-    deadlineMs: 20_000,
-    responseSchema: REPLY_SCHEMA,
-    validate: (json) => typeof (json as { balas?: unknown })?.balas === "boolean",
-  });
-  if (!reply) return { kind: "gagal" };
-  const json = reply.json as { balas: boolean; teks?: string; alasan?: string };
-  if (!json.balas) return { kind: "lewati", reason: clean(json.alasan || "Tidak perlu dibalas.", 200) };
-  const text = cleanReply(json.teks ?? "");
-  return text ? { kind: "balas", text } : { kind: "lewati", reason: "Balasan AI tidak layak dikirim." };
+  const lang = detectLanguage(job.text);
+  const ask = (text: string) =>
+    generateWithFailover({
+      system: REPLY_SYSTEM,
+      contents: [{ role: "user", parts: [{ text }] }],
+      temperature: 0.95,
+      maxOutputTokens: 300,
+      timeoutMs: 15_000,
+      deadlineMs: 20_000,
+      responseSchema: REPLY_SCHEMA,
+      validate: (json) => typeof (json as { balas?: unknown })?.balas === "boolean",
+    });
+  let reply = await ask(prompt);
+  for (let attempt = 0; ; attempt++) {
+    if (!reply) return { kind: "gagal" };
+    const json = reply.json as { balas: boolean; teks?: string; alasan?: string };
+    if (!json.balas) return { kind: "lewati", reason: clean(json.alasan || "Tidak perlu dibalas.", 200) };
+    const text = cleanReply(json.teks ?? "");
+    if (!text) return { kind: "lewati", reason: "Balasan AI tidak layak dikirim." };
+    if (matchesLanguage(text, lang)) return { kind: "balas", text };
+    // Bahasa salah: minta sekali lagi dengan pengingat tegas; tetap salah = tidak dikirim.
+    if (attempt >= 1 || !lang) return { kind: "lewati", reason: `Balasan AI tidak berbahasa ${LANG_NAMES[lang ?? "id"]} seperti komentarnya.` };
+    reply = await ask(`${prompt}\n\nPERINGATAN: balasan sebelumnya ("${clean(text, 200)}") salah bahasa. Tulis ulang dalam bahasa ${LANG_NAMES[lang]}.`);
+  }
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
