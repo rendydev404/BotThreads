@@ -41,7 +41,10 @@ export interface SqlExecutor {
   ): Promise<{ rows: R[]; rowCount?: number | null }>;
 }
 
-/** Fungsi SQL yang mengembalikan `RETURNS TABLE(...)` (baris majemuk, bukan skalar/jsonb tunggal). */
+/**
+ * Fungsi SQL yang sudah diketahui mengembalikan `RETURNS TABLE(...)` (baris majemuk, bukan skalar/jsonb tunggal).
+ * Fungsi lain dicek sekali di `pg_proc` (lihat `isSetReturning`), jadi fungsi tabel baru tidak perlu didaftarkan.
+ */
 const TABLE_RPC_FUNCTIONS = new Set([
   "dash_daily_by_date",
   "dash_daily_by_account",
@@ -709,6 +712,23 @@ export { resolveSafeMediaPath };
 /* ------------------------------------------------------------------ Klien Utama */
 
 export function createPgClient(exec: SqlExecutor) {
+  // Hasil cek RETURNS TABLE/SETOF per fungsi; disimpan per klien (satu klien per proses di produksi).
+  const setReturning = new Map<string, boolean>();
+  const isSetReturning = async (fn: string): Promise<boolean> => {
+    if (TABLE_RPC_FUNCTIONS.has(fn)) return true;
+    const known = setReturning.get(fn);
+    if (known !== undefined) return known;
+    const res = await exec.query<{ n: number | string; s: boolean | null }>(
+      `SELECT count(*) AS n, bool_or(p.proretset) AS s FROM pg_proc p
+       WHERE p.proname = $1 AND p.pronamespace = 'public'::regnamespace`,
+      [fn]
+    );
+    const row = res.rows[0];
+    const s = row?.s === true;
+    // Fungsi yang belum ada tidak disimpan: begitu migrasinya dipasang, cek berikutnya langsung benar.
+    if (Number(row?.n ?? 0) > 0) setReturning.set(fn, s);
+    return s;
+  };
   return {
     from: (table: string) => new PgQueryBuilder(exec, table),
     rpc: async (fn: string, args: Record<string, unknown> = {}): Promise<PgResult> => {
@@ -717,8 +737,9 @@ export function createPgClient(exec: SqlExecutor) {
         const keys = Object.keys(args).filter((k) => args[k] !== undefined);
         const values = keys.map((k) => serializeParam(args[k]));
         const namedArgs = keys.map((k, i) => `${quoteIdent(k)} => $${i + 1}`).join(", ");
-        const sql = TABLE_RPC_FUNCTIONS.has(fn)
-          ? `SELECT COALESCE(jsonb_agg(row_to_json(_t)), '[]'::jsonb) AS r FROM ${quoteIdent(fn)}(${namedArgs}) _t`
+        const sql = (await isSetReturning(fn))
+          ? // Subquery: fungsi satu kolom pun tetap jadi baris berkunci nama kolom (bukan nilai skalar).
+            `SELECT COALESCE(jsonb_agg(row_to_json(_t)), '[]'::jsonb) AS r FROM (SELECT * FROM ${quoteIdent(fn)}(${namedArgs})) _t`
           : `SELECT ${quoteIdent(fn)}(${namedArgs}) AS r`;
         const res = await exec.query<{ r: unknown }>(sql, values);
         const raw = res.rows[0]?.r ?? null;

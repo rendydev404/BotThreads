@@ -220,6 +220,32 @@ describe("pg-direct + sql/000_base_schema.sql", () => {
     );
   });
 
+  it("mengenali sendiri fungsi RETURNS TABLE yang tidak ada di daftar (mis. dash_acmt_reply_poll_targets)", async () => {
+    await pglite.exec(`
+      CREATE FUNCTION uji_tabel_baru(p_n integer) RETURNS TABLE ("mediaId" text, "postedAt" timestamp)
+      LANGUAGE sql AS $$ SELECT 'm' || g, timestamp '2026-12-10 04:00:00' FROM generate_series(1, p_n) g $$;
+      CREATE FUNCTION uji_tabel_kosong() RETURNS TABLE (id text) LANGUAGE sql AS $$ SELECT 'x' WHERE false $$;
+      CREATE FUNCTION uji_tabel_satu() RETURNS TABLE (id text) LANGUAGE sql AS $$ SELECT 'x' $$;
+      CREATE FUNCTION uji_skalar(p_n integer) RETURNS jsonb LANGUAGE sql AS $$ SELECT jsonb_build_object('n', p_n) $$;
+    `);
+    const rows = await client.rpc("uji_tabel_baru", { p_n: 2 });
+    expect(rows.error).toBeNull();
+    expect(rows.data).toEqual([
+      { mediaId: "m1", postedAt: "2026-12-10T04:00:00" },
+      { mediaId: "m2", postedAt: "2026-12-10T04:00:00" },
+    ]);
+    // Panggilan kedua memakai hasil cek yang disimpan.
+    expect((await client.rpc("uji_tabel_baru", { p_n: 1 })).data).toHaveLength(1);
+    expect((await client.rpc("uji_tabel_kosong")).data).toEqual([]);
+    expect((await client.rpc("uji_tabel_satu")).data).toEqual([{ id: "x" }]);
+    expect((await client.rpc("uji_skalar", { p_n: 3 })).data).toEqual({ n: 3 });
+
+    // Fungsi yang belum dipasang tetap galat 42883 (deteksi "belum dipasang" di pemanggil ikut jalan).
+    const missing = await client.rpc("uji_belum_ada", { p_n: 1 });
+    expect(missing.data).toBeNull();
+    expect(missing.error?.code).toBe("42883");
+  });
+
   it("menyimpan, menyajikan URL publik, menyapu yatim, dan menghapus berkas media lokal", async () => {
     const store = client.storage.from("threads-media");
     const up = await store.upload("tmp/post_123/0.jpg", Buffer.from([0xff, 0xd8, 0xff]));
